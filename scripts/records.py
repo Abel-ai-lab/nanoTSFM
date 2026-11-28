@@ -749,12 +749,14 @@ def scatter_chart(entries, standalone=False, narrow=False) -> str:
     corner = f'<polygon class="star" points="{star}"><title>Best corner</title></polygon>'
     taken.append((sx - 12, sy - 12, sx + 12, sy + 12))
     path = " L".join(f"{cx:.1f},{cy:.1f}" for cx, cy, _ in records)
-    parts.append(f'<path class="best" d="M{path}"/>')
+    # Records and their line are drawn after the models, so a model never covers a record; their
+    # labels are still placed first, so they get the clearest spots.
+    above = [f'<path class="best" d="M{path}"/>']
     labels = []
     for i, (folder, team, result) in enumerate(entries):
         cx, cy, r = records[i]
         label = str(i + 1)
-        parts.append(
+        above.append(
             f'<circle class="rec" cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}"'
             f"{record_tip(i + 1, folder, team, result)}/>"
         )
@@ -772,6 +774,7 @@ def scatter_chart(entries, standalone=False, narrow=False) -> str:
             f'<text class="rlabel{ours}" {place(cx, cy, r, label, taken, frame)}>'
             f"{esc(label)}</text>"
         )
+    parts += above
     middle = top + (height - top - bottom) / 2
     parts.append(
         f'<text class="sub" x="{left + (width - left - right) / 2:.1f}" y="{height - 8}" '
