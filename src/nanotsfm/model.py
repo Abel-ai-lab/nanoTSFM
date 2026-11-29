@@ -93,11 +93,13 @@ class ModelConfig:
 
 def network_config(config: ModelConfig) -> ModelConfig:
     """The network's own config. With polyphase_forecast_strides, context_length is the history the
-    forecast reads, and the network reads that divided by the longest stride: each phase of the
-    longest stride then gets the network's full context. See Polyphase."""
+    forecast reads, and the network reads that divided by the longest supported inference stride.
+    Each phase of that stride then gets the network's full context. See Polyphase."""
     if not config.polyphase_forecast_strides:
         return config
     stride = max(config.polyphase_forecast_strides)
+    if config.infer_locked_history:
+        stride = max(stride, PERIOD_STRIDES[1])
     if config.context_length % (stride * config.patch_length):
         raise ValueError(
             "With polyphase_forecast_strides, context_length must divide into "

@@ -1,6 +1,6 @@
 {
   "model": {
-    "context_length": 4096,
+    "context_length": 12288,
     "prediction_length": 512,
     "patch_length": 32,
     "width": 384,
