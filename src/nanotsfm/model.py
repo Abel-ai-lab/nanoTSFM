@@ -6,6 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from nanotsfm._cdf import pool_quantiles
 from nanotsfm.data import MAX_VARIATES, pack_windows
 
 QUANTILES = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
@@ -19,6 +20,7 @@ PERIOD_MIN_POINTS = 64  # each phase keeps this many, two patches of the base mo
 PHASE_SLOTS = 4  # TinyCast's K: a series can hold a daily and a weekly period together
 PHASE_ALPHA = 0.05  # TinyCast's Fisher test level, Bonferroni-corrected across bins
 LIST_FIELDS = ("polyphase_forecast_strides",)
+LOCKED_HISTORY_BATCH_ROWS = 8
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,7 @@ class ModelConfig:
     infer_views: bool = False  # median of the x, -x and, if never negative, square-root views
     infer_sign_clip: bool = False  # a one-signed history keeps its forecasts on that side of 0
     infer_integer_snap: bool = False  # round forecasts of a never-negative whole-number history
+    infer_locked_history: bool = False  # pool CDFs and extend period-locked phases on the first block
     # Forecast-time options; they change forecast(), never the weights or training.
     flip_symmetric: bool = False  # average f(x) with -f(-x), quantile order reversed
     clamp_positive: bool = False  # no quantile below 0 when the observed history is >= 0
@@ -68,7 +71,7 @@ class ModelConfig:
             raise ValueError("width must split into heads of even size")
         if not 0 <= self.dropout < 1:
             raise ValueError("dropout must be in [0, 1)")
-        for key in ("infer_views", "infer_sign_clip", "infer_integer_snap"):
+        for key in ("infer_views", "infer_sign_clip", "infer_integer_snap", "infer_locked_history"):
             if type(getattr(self, key)) is not bool:
                 raise ValueError(f"{key} must be true or false")
         if type(self.infer_tail_floor) is not bool:
@@ -82,6 +85,8 @@ class ModelConfig:
             raise ValueError("polyphase_forecast_period must be true or false")
         if self.polyphase_forecast_period and not strides:
             raise ValueError("polyphase_forecast_period falls back on polyphase_forecast_strides")
+        if self.infer_locked_history and not (self.polyphase_forecast_period and self.infer_views):
+            raise ValueError("infer_locked_history requires period-locked strides and inference views")
         if type(self.phase_tokens) is not bool:
             raise ValueError("phase_tokens must be true or false")
 
@@ -201,7 +206,9 @@ class NanoTSFM(nn.Module):
         if config.phase_tokens:  # starts at zero and draws no random numbers
             self.phase_link = nn.Parameter(torch.zeros(2 * PHASE_SLOTS, config.width))
 
-    def next_patch(self, values: torch.Tensor, series_ids: torch.Tensor):
+    def next_patch(
+        self, values: torch.Tensor, series_ids: torch.Tensor, *, phase_context: int | None = None
+    ):
         """Predict the next patch from [B,V,T] values; equal IDs share variate attention."""
         batch, variates, length = values.shape
         patch = self.config.patch_length
@@ -221,7 +228,8 @@ class NanoTSFM(nn.Module):
         x = self.embed(tokens) + self.embed_mlp(tokens)
         if self.config.phase_tokens:
             # The window's first point is t = 0, and a token's phase is its patch center's.
-            periods = detect_periods(values[..., : self.config.context_length])[..., None, :]
+            context = self.config.context_length if phase_context is None else phase_context
+            periods = detect_periods(values[..., :context])[..., None, :]
             center = torch.arange(patches, device=x.device, dtype=torch.float64)
             center = (center * patch + (patch - 1) / 2)[:, None]
             turns, found = center / periods.clamp_min(1), periods > 0
@@ -278,7 +286,10 @@ class Polyphase(nn.Module):
         self.strides = base.config.polyphase_forecast_strides
         self.weight = base.config.polyphase_forecast_weight
         self.by_period = base.config.polyphase_forecast_period
-        context = base.config.context_length * max(self.strides)
+        self.recent_context = base.config.context_length * max(self.strides)
+        context = self.recent_context
+        if base.config.infer_locked_history:
+            context = max(context, base.config.context_length * PERIOD_STRIDES[1])
         self.config = replace(base.config, context_length=context)
 
     def interlaced(self, history: torch.Tensor, series_ids: torch.Tensor, stride: int):
@@ -332,6 +343,34 @@ class Polyphase(nn.Module):
         for stride, chosen in sorted(self.period_plan(history, series_ids).items()):
             yield self.interlaced_series(history, stride, chosen)
 
+    def locked_first_forecasts(self, recent, older, series_ids):
+        """Give a high-stride phase enough observations to fill its original model context."""
+        limit = self.base.config.context_length
+        minimum = self.base.config.patch_length * POLYPHASE_MIN_PATCHES
+        has_older = older.isfinite().any(-1)
+        for stride, groups in sorted(self.period_plan(recent, series_ids).items()):
+            if stride <= max(self.strides):
+                yield self.interlaced_series(recent, stride, groups)
+                continue
+            counts = [
+                recent[..., (recent.shape[-1] + lead) % stride :: stride][..., -limit:]
+                .isfinite().sum(-1)
+                for lead in range(stride)
+            ]
+            eligible = torch.stack(counts).amin(0) >= minimum
+            on_route = torch.zeros_like(eligible)
+            for row, channels in groups:
+                on_route[row, channels] = True
+            eligible &= on_route
+            extend = eligible & has_older
+            if extend.any():
+                prefix = older.masked_fill(~extend[..., None], torch.nan)
+                values = torch.cat((prefix, recent), dim=-1)
+                prediction, usable = self.interlaced_series(values, stride, groups)
+                yield prediction, usable & eligible
+            else:
+                yield self.interlaced_series(recent, stride, groups)
+
     @staticmethod
     def blend(normal: torch.Tensor, forecasts, share: float) -> torch.Tensor:
         """normal, with `share` of it replaced by the mean of the forecasts each series can use."""
@@ -364,7 +403,8 @@ def load_checkpoint(path: Path, device="cpu"):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     if checkpoint.get("format_version") != 3:
         raise ValueError("Unsupported checkpoint version")
-    model = NanoTSFM(ModelConfig(**checkpoint["model_config"]))
+    config = ModelConfig(**checkpoint["model_config"])
+    model = NanoTSFM(config)
     model.load_state_dict(checkpoint["model"])
     if model.config.polyphase_forecast_strides:
         model = Polyphase(model)
@@ -383,6 +423,29 @@ def rollout(model, history: torch.Tensor, horizon: int, series_ids: torch.Tensor
         blocks.append(prediction[..., :take, :])
         history = torch.cat([history, prediction[..., 4]], dim=-1)[..., -context:]
         remaining -= take
+    return torch.cat(blocks, dim=-2)
+
+
+def locked_history_rollout(model: Polyphase, history, horizon, series_ids):
+    """Emit CDF quantiles while retaining the original blend for median feedback."""
+    context = model.recent_context
+    older, recent = history[..., :-context], history[..., -context:]
+    blocks, remaining = [], horizon
+    while remaining:
+        raw = model.base(recent[..., -model.base.config.context_length :], series_ids).double()
+        if older.shape[-1]:
+            members = tuple(model.locked_first_forecasts(recent, older, series_ids))
+            older = older[..., :0]
+        else:
+            members = tuple(model.forecasts(recent, series_ids))
+        take = min(remaining, raw.shape[-2])
+        phase = model.blend(raw[..., :take, :], members, 1.0)
+        pooled = pool_quantiles(raw[..., :take, :], phase, model.weight)
+        blocks.append(pooled.float().sort(dim=-1).values)
+        remaining -= take
+        if remaining:
+            feedback = model.blend(raw, members, model.weight).float().sort(dim=-1).values[..., 4]
+            recent = torch.cat((recent, feedback), dim=-1)[..., -context:]
     return torch.cat(blocks, dim=-2)
 
 
@@ -429,27 +492,34 @@ def channel_strides(history: torch.Tensor):
     return torch.where(clear, torch.minimum(stride, room), 0), strength
 
 
-def signed_forecast(model, history, horizon: int, series_ids) -> torch.Tensor:
+def signed_forecast(model, history, horizon: int, series_ids, *, predict=rollout) -> torch.Tensor:
     """The forecast of -x, mapped back: q_t(x) = -q_{1-t}(-x)."""
-    return -rollout(model, -history, horizon, series_ids).flip(-1)
+    return -predict(model, -history, horizon, series_ids).flip(-1)
 
 
-def views_forecast(model, history, horizon: int, series_ids) -> torch.Tensor:
+def views_forecast(
+    model, history, horizon: int, series_ids, *, predict=rollout, full=None, native=None
+) -> torch.Tensor:
     """Per quantile, the mean of the middle two of four forecasts: of x, of -x, and for a
     never-negative series of sqrt(x) and -sqrt(x), each mapped back. Any other series counts its
     first two views twice. Every view is a forecast of this model from the series' own history."""
-    native = rollout(model, history, horizon, series_ids)
-    flipped = signed_forecast(model, history, horizon, series_ids)
+    values = history if full is None else full
+    if native is None:
+        native = predict(model, values, horizon, series_ids)
+    flipped = signed_forecast(model, values, horizon, series_ids, predict=predict)
     observed = history.isfinite()
     nonneg = observed.any(-1) & torch.where(observed, history >= 0, True).all(-1)  # [B,V]
     passes = [native, flipped]
     rows = nonneg.any(-1)
     if rows.any():
         root = torch.where(observed[rows], history[rows].clamp_min(0).sqrt(), torch.nan)
+        if full is not None:
+            older = full[rows, :, : -history.shape[-1]]
+            root = torch.cat((torch.where(older >= 0, older.sqrt(), torch.nan), root), dim=-1)
         keep = nonneg[rows][..., None, None]
         views = (
-            (rollout(model, root, horizon, series_ids[rows]), native),
-            (signed_forecast(model, root, horizon, series_ids[rows]), flipped),
+            (predict(model, root, horizon, series_ids[rows]), native),
+            (signed_forecast(model, root, horizon, series_ids[rows], predict=predict), flipped),
         )
         for view, fallback in views:
             full = fallback.clone()
@@ -461,12 +531,19 @@ def views_forecast(model, history, horizon: int, series_ids) -> torch.Tensor:
     return ordered[1:3].mean(0)
 
 
-def model_forecast(model, history, horizon: int, series_ids) -> torch.Tensor:
+def model_forecast(model, history, horizon: int, series_ids, *, full=None) -> torch.Tensor:
     config = model.config
     if config.infer_views:  # views over the first pass; past it, the plain rollout
         first = config.prediction_length
-        native = rollout(model, history, horizon, series_ids)
-        near = views_forecast(model, history, min(horizon, first), series_ids)
+        if full is None:
+            native = rollout(model, history, horizon, series_ids)
+            near = views_forecast(model, history, min(horizon, first), series_ids)
+        else:
+            native = locked_history_rollout(model, full, horizon, series_ids)
+            near = views_forecast(
+                model, history, min(horizon, first), series_ids,
+                predict=locked_history_rollout, full=full, native=native[..., :first, :],
+            )
         return torch.cat([near, native[..., first:, :]], dim=-2).sort(-1).values
     return rollout(model, history, horizon, series_ids)
 
@@ -492,10 +569,10 @@ def floor_tail(result: torch.Tensor, cycle: torch.Tensor, first: int) -> torch.T
     return torch.cat([result[..., :first, :], result[..., first:, 4:5] + wider], dim=-2)
 
 
-def infer_forecast(model, history, horizon: int, series_ids) -> torch.Tensor:
+def infer_forecast(model, history, horizon: int, series_ids, *, full=None) -> torch.Tensor:
     """The model's forecast with the infer_* steps: views, tail floor, clamp, sign clip, snap."""
     config = model.config
-    result = model_forecast(model, history, horizon, series_ids)
+    result = model_forecast(model, history, horizon, series_ids, full=full)
     if config.infer_tail_floor and horizon > config.prediction_length:
         filled = forward_fill(history)
         cycle, clear = infer_period(filled, filled.isfinite().sum(-1))
@@ -556,18 +633,39 @@ def _forecast(model, history: torch.Tensor, horizon: int, series_ids=None) -> to
         history = history[:, None]
     if history.shape[1] > MAX_VARIATES:
         raise ValueError("Split related variates into consecutive groups of at most 32")
+    if series_ids is not None and series_ids.shape != history.shape[:2]:
+        raise ValueError("series_ids must match batch and variate dimensions")
+    was_training = model.training
+    model.eval()
+    try:
+        if isinstance(model, Polyphase) and model.config.infer_locked_history:
+            parts = []
+            for start in range(0, len(history), LOCKED_HISTORY_BATCH_ROWS):
+                rows = slice(start, start + LOCKED_HISTORY_BATCH_ROWS)
+                ids = None if series_ids is None else series_ids[rows]
+                parts.append(_forecast_rows(model, history[rows], horizon, ids, locked_history=True))
+            result = torch.cat(parts)
+        else:
+            result = _forecast_rows(model, history, horizon, series_ids)
+        return result[:, 0] if univariate else result
+    finally:
+        model.train(was_training)
+
+
+def _forecast_rows(model, history, horizon, series_ids, *, locked_history=False):
     device = next(model.parameters()).device
     history = history.to(device=device, dtype=torch.float32)
     if series_ids is None:
         series_ids = torch.zeros(history.shape[:2], dtype=torch.long, device=device)
     else:
         series_ids = series_ids.to(device)
-    if series_ids.shape != history.shape[:2]:
-        raise ValueError("series_ids must match batch and variate dimensions")
     context = model.config.context_length
+    if locked_history:
+        history = history[..., -context:]
+        recent = model.recent_context
+        history = F.pad(history, (max(0, recent - history.shape[-1]), 0), value=torch.nan)
+        return infer_forecast(model, history[..., -recent:], horizon, series_ids, full=history)
     history = F.pad(history, (max(0, context - history.shape[-1]), 0), value=float("nan"))
-    was_training = model.training
-    model.eval()
     config = model.config
     tricks = (
         config.infer_clamp
@@ -576,9 +674,5 @@ def _forecast(model, history: torch.Tensor, horizon: int, series_ids=None) -> to
         or config.infer_sign_clip
         or config.infer_integer_snap
     )
-    try:
-        predict = infer_forecast if tricks else rollout
-        result = predict(model, history, horizon, series_ids)
-        return result[:, 0] if univariate else result
-    finally:
-        model.train(was_training)
+    predict = infer_forecast if tricks else rollout
+    return predict(model, history, horizon, series_ids)
